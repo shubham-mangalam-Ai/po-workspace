@@ -108,12 +108,23 @@ export async function POST(request) {
     // each incoming company by id onto its stored counterpart so editing
     // one company (or setting its PIN) can't blank out another company's
     // PIN, and so editing unrelated fields doesn't blank out its own PIN.
+    //
+    // "Add a company on this PIN" (the Companies tab's + button) never
+    // sends the browser an actual PIN to copy -- it can't, the browser was
+    // never given one. Instead the new company carries a `clonePinFrom`
+    // pointer (another company's id), and the real PIN value is copied
+    // server-side, here, from that company's own stored accessPin. The
+    // pointer itself is never persisted.
     if (key === "companies" && Array.isArray(value)) {
       const existingList = Array.isArray(existing) ? existing : [];
       const byId = Object.fromEntries(existingList.map((c) => [c.id, c]));
       toStore = value.map((incoming) => {
-        const { hasAccessPin, ...clean } = incoming; // never persist the derived display-only flag
-        return { ...(byId[clean.id] || {}), ...clean };
+        const { hasAccessPin, clonePinFrom, ...clean } = incoming; // never persist derived/transient fields
+        const merged = { ...(byId[clean.id] || {}), ...clean };
+        if (clonePinFrom && byId[clonePinFrom]) {
+          merged.accessPin = byId[clonePinFrom].accessPin || "";
+        }
+        return merged;
       });
     }
 
