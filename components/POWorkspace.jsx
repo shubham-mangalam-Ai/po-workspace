@@ -750,7 +750,14 @@ async function verifyProjectPinOnServer(pin) {
     });
     if (!res.ok) return null;
     const data = await res.json();
-    return data.ok ? { companyId: data.companyId, companyName: data.companyName } : null;
+    if (!data.ok) return null;
+    // A pin may now cover a GROUP of companies (several sharing one access
+    // pin). `companies` is the full group; companyId/companyName are kept
+    // for compatibility and default to the first company in that group.
+    const companies = Array.isArray(data.companies) && data.companies.length
+      ? data.companies
+      : [{ id: data.companyId, name: data.companyName }];
+    return { companies, companyId: data.companyId, companyName: data.companyName };
   } catch (e) {
     return null;
   }
@@ -805,8 +812,17 @@ export default function POWorkspace() {
         if (raw) {
           const saved = JSON.parse(raw);
           const result = await verifyProjectPinOnServer(saved.pin);
-          if (result && result.companyId === saved.companyId) {
-            setProjectAuth({ companyId: result.companyId, companyName: result.companyName, pin: saved.pin });
+          // Group membership can change (admin may add/remove companies
+          // from a pin), so re-check that the previously active company is
+          // still in the group rather than requiring an exact single match.
+          const stillValid = result && result.companies.some((c) => c.id === saved.companyId);
+          if (stillValid) {
+            setProjectAuth({
+              companies: result.companies,
+              companyId: saved.companyId,
+              companyName: result.companies.find((c) => c.id === saved.companyId)?.name || result.companyName,
+              pin: saved.pin,
+            });
             setEntryMode("project");
             setCheckingSession(false);
             return;
@@ -937,6 +953,13 @@ function ProjectDashboard({ auth, onExit }) {
   const { companyId, pin, companyName } = auth;
   const [loading, setLoading] = useState(true);
   const [company, setCompany] = useState(null);
+  // Every company this pin unlocks (may be just one). Seeded from the
+  // login/session check, then kept in sync with the server on every load()
+  // in case admin adds/removes companies from the group later.
+  const [companies, setCompanies] = useState(auth.companies && auth.companies.length ? auth.companies : [{ id: companyId, name: companyName }]);
+  // Which company a NEW request is being raised for -- the dropdown's
+  // selection. Only shown when the group has more than one company.
+  const [requestCompanyId, setRequestCompanyId] = useState(companyId);
   const [requests, setRequests] = useState([]);
   const [quickItems, setQuickItems] = useState(DEFAULT_QUICK_ITEMS);
   const [materialCategories, setMaterialCategories] = useState(DEFAULT_MATERIAL_CATEGORIES);
@@ -968,6 +991,7 @@ function ProjectDashboard({ auth, onExit }) {
     const data = await projectList(companyId, pin);
     if (data && data.ok) {
       setCompany(data.company);
+      setCompanies(data.companies && data.companies.length ? data.companies : [data.company].filter(Boolean));
       setRequests(data.requests || []);
       setQuickItems(data.quickItems && data.quickItems.length ? data.quickItems : DEFAULT_QUICK_ITEMS);
       setMaterialCategories(data.materialCategories && data.materialCategories.length ? data.materialCategories : DEFAULT_MATERIAL_CATEGORIES);
@@ -985,6 +1009,19 @@ function ProjectDashboard({ auth, onExit }) {
       flash("Could not load your data. Your session may have expired.");
     }
     if (showSpinner) setLoading(false);
+  }
+
+  // When the person switches which company a new request is for, refill
+  // the site address/contact fields with THAT company's own defaults, so a
+  // PO doesn't accidentally carry over another company's site details.
+  function handleRequestCompanyChange(id) {
+    setRequestCompanyId(id);
+    const match = companies.find((c) => c.id === id);
+    if (match) {
+      setSiteAddress(match.siteAddress || "");
+      setSiteContactPerson(match.siteContactPerson || "");
+      setSiteContactMobile(match.siteContactMobile || "");
+    }
   }
 
   useEffect(() => {
@@ -1039,6 +1076,10 @@ function ProjectDashboard({ auth, onExit }) {
       siteAddress: siteAddress.trim(),
       siteContactPerson: siteContactPerson.trim(),
       siteContactMobile: siteContactMobile.trim(),
+      // Which company (GST entity) this PO is actually for -- re-checked
+      // server-side against this pin's company group, so this can never
+      // attribute the PO to a company outside the group.
+      targetCompanyId: requestCompanyId,
     });
     setSubmitting(false);
     if (!res.ok) return flash(res.error || "Could not send the request.");
@@ -1091,7 +1132,9 @@ function ProjectDashboard({ auth, onExit }) {
           <img src="/logo.png" alt="Company logo" style={{ height: 34, width: "auto", display: "block" }} />
           <div>
             <div style={{ fontFamily: F_DISPLAY, fontWeight: 700, fontSize: 19, letterSpacing: "0.01em" }}>PO Register</div>
-            <div style={{ fontSize: 11, color: INK_SOFT }}>{company?.name || companyName}</div>
+            <div style={{ fontSize: 11, color: INK_SOFT }}>
+              {companies.length > 1 ? `${companies.length} companies on this PIN` : (company?.name || companyName)}
+            </div>
           </div>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -1130,7 +1173,26 @@ function ProjectDashboard({ auth, onExit }) {
           <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1.4fr) minmax(0,1fr)", gap: 20 }}>
             <div style={{ background: PAPER_CARD, border: `1px solid ${RULE}`, borderRadius: 10, padding: 20 }}>
               <div style={{ fontFamily: F_DISPLAY, fontWeight: 700, fontSize: 17, marginBottom: 4 }}>New material request</div>
-              <div style={{ fontSize: 12, color: INK_SOFT, marginBottom: 16 }}>For {company?.name || companyName}. Rates, GST, and vendor are filled in by the PO admin — you don't need them.</div>
+              <div style={{ fontSize: 12, color: INK_SOFT, marginBottom: 16 }}>
+                {companies.length > 1
+                  ? "Rates, GST, and vendor are filled in by the PO admin — you don't need them."
+                  : `For ${company?.name || companyName}. Rates, GST, and vendor are filled in by the PO admin — you don't need them.`}
+              </div>
+
+              {companies.length > 1 && (
+                <div style={{ marginBottom: 12 }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: INK_SOFT, textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: 4 }}>
+                    This PO is for
+                  </div>
+                  <select value={requestCompanyId} onChange={(e) => handleRequestCompanyChange(e.target.value)}
+                    style={{ width: "100%", fontFamily: F_BODY, fontSize: 14, fontWeight: 600, padding: "9px 10px", border: `2px solid ${STAMP_RED}`, borderRadius: 6, background: "#fff", color: INK, boxSizing: "border-box" }}>
+                    {companies.map((c) => (
+                      <option key={c.id} value={c.id}>{c.name}</option>
+                    ))}
+                  </select>
+                  <div style={{ fontSize: 11, color: INK_SOFT, marginTop: 4 }}>Double-check this — the PO will be raised under whichever company is selected here.</div>
+                </div>
+              )}
 
               <div style={{ marginBottom: 12 }}>
                 <LabeledInput label="Your name" placeholder="Requested by" value={requestedBy} onChange={(e) => setRequestedBy(e.target.value)} />
@@ -1195,6 +1257,9 @@ function ProjectDashboard({ auth, onExit }) {
                         <div>
                           <div style={{ fontSize: 13, fontWeight: 600 }}>{r.category || "Material request"}</div>
                           <div style={{ fontSize: 12, color: INK_SOFT }}>{r.items.length} item{r.items.length !== 1 ? "s" : ""} &middot; {r.requestedBy || "unnamed"}</div>
+                          {companies.length > 1 && r.companyName && (
+                            <div style={{ fontSize: 11, color: STAMP_RED, fontWeight: 600, marginTop: 2 }}>{r.companyName}</div>
+                          )}
                         </div>
                         <Stamp3 text={b.text} color={b.color} />
                       </div>
@@ -1224,6 +1289,9 @@ function ProjectDashboard({ auth, onExit }) {
                         <div>
                           <div style={{ fontSize: 14, fontWeight: 600 }}>{r.category || "Material request"}</div>
                           <div style={{ fontSize: 12, color: INK_SOFT, marginTop: 2 }}>{r.items.length} item{r.items.length !== 1 ? "s" : ""} &middot; by {r.requestedBy || "—"}</div>
+                          {companies.length > 1 && r.companyName && (
+                            <div style={{ fontSize: 11, color: STAMP_RED, fontWeight: 600, marginTop: 2 }}>{r.companyName}</div>
+                          )}
                           {r.status === "received" && <div style={{ fontSize: 11, color: TEAL, marginTop: 3 }}>Confirmed by {r.materialReceivedBy || "—"}</div>}
                         </div>
                       </div>
@@ -1940,14 +2008,37 @@ function CompaniesTab({ companies, requests, onSaveCompanies, settings, onChange
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [form, setForm] = useState(blankCompany());
+  // When set, Save adds a brand new company that shares the SOURCE
+  // company's project-access PIN (same pin group) -- the actual PIN value
+  // is never visible here; it's copied server-side by id (see app/api/kv).
+  const [cloneFromId, setCloneFromId] = useState(null);
 
-  function startAdd() { setForm(blankCompany()); setEditingId(null); setFormOpen(true); }
-  function startEdit(c) { setForm({ ...c }); setEditingId(c.id); setFormOpen(true); }
+  function startAdd() { setForm(blankCompany()); setEditingId(null); setCloneFromId(null); setFormOpen(true); }
+  function startEdit(c) { setForm({ ...c }); setEditingId(c.id); setCloneFromId(null); setFormOpen(true); }
+  function startAddOnSamePin(source) {
+    setForm({
+      ...blankCompany(),
+      registeredAddress: source.registeredAddress || "",
+      siteAddress: source.siteAddress || "",
+      siteContactPerson: source.siteContactPerson || "",
+      siteContactMobile: source.siteContactMobile || "",
+      poPrefix: source.poPrefix || "ML",
+    });
+    setEditingId(null);
+    setCloneFromId(source.id);
+    setFormOpen(true);
+  }
   function save() {
     if (!form.name.trim()) return;
-    if (editingId) onSaveCompanies(companies.map((c) => (c.id === editingId ? { ...form } : c)));
-    else onSaveCompanies([...companies, { ...form, id: form.id || uid() }]);
+    if (editingId) {
+      onSaveCompanies(companies.map((c) => (c.id === editingId ? { ...form } : c)));
+    } else {
+      const newCompany = { ...form, id: form.id || uid() };
+      if (cloneFromId) newCompany.clonePinFrom = cloneFromId;
+      onSaveCompanies([...companies, newCompany]);
+    }
     setFormOpen(false);
+    setCloneFromId(null);
   }
   function remove(id) { onSaveCompanies(companies.filter((c) => c.id !== id)); }
 
@@ -2023,6 +2114,13 @@ function CompaniesTab({ companies, requests, onSaveCompanies, settings, onChange
 
       {formOpen && (
         <div style={{ background: "#fff", border: `1px dashed ${RULE}`, borderRadius: 8, padding: 14, marginBottom: 16, display: "grid", gap: 8, maxWidth: 600 }}>
+          {cloneFromId && (
+            <div style={{ background: "#FAEEDA", color: "#854F0B", fontSize: 12, borderRadius: 6, padding: "8px 10px", display: "flex", alignItems: "center", gap: 6 }}>
+              <Plus size={14} />
+              This new company will share the same project PIN as{" "}
+              <strong>{companies.find((c) => c.id === cloneFromId)?.name}</strong> — one PIN, both companies.
+            </div>
+          )}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <LabeledInput label="Company name" value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} />
             <LabeledInput label="GST no." value={form.gst} onChange={(e) => setForm((f) => ({ ...f, gst: e.target.value }))} />
@@ -2049,6 +2147,7 @@ function CompaniesTab({ companies, requests, onSaveCompanies, settings, onChange
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
                 <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>{c.name}</div>
                 <div style={{ display: "flex", gap: 4 }}>
+                  <IconBtn onClick={() => startAddOnSamePin(c)} title="Add another company on this same PIN"><Plus size={14} /></IconBtn>
                   <IconBtn onClick={() => startEdit(c)} title="Edit company"><Pencil size={14} /></IconBtn>
                   <ConfirmDelete onConfirm={() => remove(c.id)} />
                 </div>
