@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "../../../../lib/supabaseAdmin";
-import { getCompanies } from "../../../../lib/projectData";
+import { getCompaniesByPin } from "../../../../lib/projectData";
 
 // Checks a PIN against every company's accessPin and, on a match, returns
-// only that company's id/name -- never the list of companies, never any
-// other company's data, never the PIN itself.
+// EVERY company that shares this PIN (a PIN can now legitimately map to
+// more than one company/GST entity, e.g. one contractor running several
+// companies out of the same office) -- never any other company's data,
+// never the PIN itself.
 export async function POST(request) {
   let body;
   try {
@@ -18,12 +20,17 @@ export async function POST(request) {
 
   try {
     const supabase = getSupabaseAdmin();
-    const companies = await getCompanies(supabase);
-    const match = companies.find(
-      (c) => typeof c.accessPin === "string" && c.accessPin.trim().length > 0 && c.accessPin.trim() === pin
-    );
-    if (!match) return NextResponse.json({ ok: false });
-    return NextResponse.json({ ok: true, companyId: match.id, companyName: match.name });
+    const group = await getCompaniesByPin(supabase, pin);
+    if (!group.length) return NextResponse.json({ ok: false });
+    const companies = group.map((c) => ({ id: c.id, name: c.name }));
+    return NextResponse.json({
+      ok: true,
+      companies,
+      // Kept for compatibility with anything still expecting a single
+      // company: the first (and, for an un-grouped PIN, only) match.
+      companyId: companies[0].id,
+      companyName: companies[0].name,
+    });
   } catch (err) {
     console.error("project verify-pin failed:", err);
     return NextResponse.json({ error: "Server error" }, { status: 500 });
