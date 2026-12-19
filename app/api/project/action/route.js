@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "../../../../lib/supabaseAdmin";
-import { verifyCompanyAccess, getRequests, saveRequests, sanitizeRequestForProject } from "../../../../lib/projectData";
+import {
+  verifyCompanyInPinGroup,
+  getCompaniesByPin,
+  getRequests,
+  saveRequests,
+  sanitizeRequestForProject,
+} from "../../../../lib/projectData";
 
 function uid() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -30,13 +36,29 @@ export async function POST(request) {
 
   try {
     const supabase = getSupabaseAdmin();
-    const company = await verifyCompanyAccess(supabase, companyId, pin);
+    // companyId here authenticates the SESSION (proves this pin unlocks at
+    // least this one company); the group it belongs to is what everything
+    // below is actually scoped to, since one pin can now cover several
+    // companies.
+    const company = await verifyCompanyInPinGroup(supabase, companyId, pin);
     if (!company) return NextResponse.json({ error: "Invalid access" }, { status: 401 });
+
+    const group = await getCompaniesByPin(supabase, pin);
+    const groupIds = new Set(group.map((c) => c.id));
 
     const allRequests = await getRequests(supabase);
 
     if (action === "submit") {
-      const { requestedBy, materialCategory, office, items, siteAddress, siteContactPerson, siteContactMobile } = body;
+      const {
+        requestedBy,
+        materialCategory,
+        office,
+        items,
+        siteAddress,
+        siteContactPerson,
+        siteContactMobile,
+        targetCompanyId,
+      } = body;
       if (!requestedBy || !String(requestedBy).trim()) {
         return NextResponse.json({ error: "Enter your name" }, { status: 400 });
       }
@@ -46,6 +68,14 @@ export async function POST(request) {
       if (!office || !String(office).trim()) {
         return NextResponse.json({ error: "Select an office" }, { status: 400 });
       }
+      // Which company (GST entity) this specific PO is for -- the
+      // dropdown's selection when the pin covers more than one company.
+      // Re-validated against the group here, server-side, so a tampered
+      // or stale value from the client can never attribute a PO to a
+      // company outside this pin's group.
+      const chosenCompanyId = targetCompanyId && groupIds.has(targetCompanyId) ? targetCompanyId : company.id;
+      const targetCompany = group.find((c) => c.id === chosenCompanyId) || company;
+
       const cleanItems = (Array.isArray(items) ? items : [])
         .filter((it) => it && String(it.description || "").trim())
         .map((it) => ({
@@ -64,7 +94,7 @@ export async function POST(request) {
         id: uid(),
         createdAt: Date.now(),
         requestedBy: String(requestedBy).trim(),
-        companyId: company.id, // always the authenticated company -- ignores anything the client might send
+        companyId: targetCompany.id, // the company picked in the dropdown -- re-validated against the pin's group above
         vendorId: "", // vendor is chosen by admin while pricing, not by the requester
         category: `${String(materialCategory).trim()} — ${String(office).trim()}`,
         materialCategory: String(materialCategory).trim(),
@@ -72,9 +102,9 @@ export async function POST(request) {
         poNo: "",
         requestDate: todayStr(),
         poDate: "",
-        siteAddress: siteAddress || company.siteAddress || "",
-        siteContactPerson: siteContactPerson || company.siteContactPerson || "",
-        siteContactMobile: siteContactMobile || company.siteContactMobile || "",
+        siteAddress: siteAddress || targetCompany.siteAddress || "",
+        siteContactPerson: siteContactPerson || targetCompany.siteContactPerson || "",
+        siteContactMobile: siteContactMobile || targetCompany.siteContactMobile || "",
         items: cleanItems,
         transportNote: "Including",
         additionalTerms: "",
@@ -95,9 +125,11 @@ export async function POST(request) {
       // which only exist once admin starts pricing, and never once
       // status has moved past "pending" (at that point admin is already
       // working on it via Process POs, so the item list is locked here).
+      // "its own" now means any company in this pin's group, not just the
+      // single company used to log in.
       const { requestId, items } = body;
       const target = allRequests.find((r) => r.id === requestId);
-      if (!target || target.companyId !== company.id) {
+      if (!target || !groupIds.has(target.companyId)) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
       }
       if (target.status !== "pending") {
@@ -127,7 +159,7 @@ export async function POST(request) {
     if (action === "cancel") {
       const { requestId } = body;
       const target = allRequests.find((r) => r.id === requestId);
-      if (!target || target.companyId !== company.id) {
+      if (!target || !groupIds.has(target.companyId)) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
       }
       if (target.status !== "pending") {
@@ -143,7 +175,7 @@ export async function POST(request) {
         return NextResponse.json({ error: "Enter your name" }, { status: 400 });
       }
       const target = allRequests.find((r) => r.id === requestId);
-      if (!target || target.companyId !== company.id) {
+      if (!target || !groupIds.has(target.companyId)) {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
       }
       if (target.status !== "generated") {
